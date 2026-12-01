@@ -1,10 +1,12 @@
 """The agent loop: model -> tool -> model."""
 
 import json
+import re
 import time
 from datetime import date, timedelta
 
-from openai import APIError, AuthenticationError, NotFoundError, OpenAI, PermissionDeniedError
+from openai import (APIError, AuthenticationError, NotFoundError, OpenAI, PermissionDeniedError,
+                    RateLimitError)
 
 from .config import Config
 from .runlog import RunLog
@@ -18,6 +20,63 @@ FATAL_MODEL_ERRORS = (AuthenticationError, PermissionDeniedError, NotFoundError)
 
 class StepLimitError(RuntimeError):
     """The run used up MAX_ROUNDS model calls without a final answer."""
+
+
+class UsageLimitError(RuntimeError):
+    """A long-window rate limit (per day or longer) is used up: waiting makes no sense."""
+
+
+# Rate limits (HTTP 429). Groq names the window in the message, e.g.
+# "... on tokens per minute (TPM) ... Please try again in 7.66s" or "... per day (TPD) ...".
+MAX_RATE_LIMIT_RETRIES = 3   # retries of one model call after a per-minute limit
+MAX_RATE_LIMIT_WAIT_S = 60   # a longer requested wait is treated like a daily limit
+DEFAULT_RATE_LIMIT_WAIT_S = 5
+LONG_WINDOW = re.compile(r"per (day|week|month)|\((TPD|RPD)\)", re.IGNORECASE)
+TRY_AGAIN_IN = re.compile(r"try again in ((?:\d+h)?(?:\d+m(?!s))?(?:[\d.]+(?:ms|s))?)")
+DURATION_PART = re.compile(r"([\d.]+)(h|ms|m|s)")
+UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+
+
+def rate_limit_wait(exc: RateLimitError) -> float | None:
+    """Seconds to wait before retrying, or None if the limit will not reset soon
+    (per-day window, or a requested wait over MAX_RATE_LIMIT_WAIT_S)."""
+    text = str(exc)
+    if LONG_WINDOW.search(text):
+        return None
+    wait = None
+    header = exc.response.headers.get("retry-after") if exc.response is not None else None
+    try:
+        wait = float(header) if header else None
+    except ValueError:
+        pass
+    if wait is None and (m := TRY_AGAIN_IN.search(text)) and m.group(1):
+        wait = sum(float(n) * UNIT_SECONDS[u] for n, u in DURATION_PART.findall(m.group(1)))
+    if wait is None:
+        wait = DEFAULT_RATE_LIMIT_WAIT_S
+    return None if wait > MAX_RATE_LIMIT_WAIT_S else wait + 0.5  # small safety margin
+
+
+def create_with_rate_limit_retry(client: OpenAI, cfg: Config, messages: list, log: RunLog,
+                                 round_no: int):
+    """One model call. A per-minute rate limit is waited out and retried (up to
+    MAX_RATE_LIMIT_RETRIES times, not counted as rounds); a daily limit raises
+    UsageLimitError, which ends the run."""
+    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+        start = time.perf_counter()
+        try:
+            return client.chat.completions.create(
+                model=cfg.model, messages=messages, tools=TOOLS, tool_choice="auto")
+        except RateLimitError as exc:
+            wait = rate_limit_wait(exc)
+            if wait is None:
+                raise UsageLimitError(f"Rate limit that does not reset soon, giving up: {exc}") \
+                    from exc
+            if attempt == MAX_RATE_LIMIT_RETRIES:
+                raise  # still limited: handled like any failed model call (costs one round)
+            log.write("error", ok=False, duration_ms=(time.perf_counter() - start) * 1000,
+                      round=round_no, fatal=False, retry_in_s=round(wait, 2),
+                      error=f"Rate limit (short window), retrying in {wait:.1f} s: {exc}")
+            time.sleep(wait)
 
 
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -37,14 +96,16 @@ def system_prompt(today: date) -> str:
         f"Today is {WEEKDAYS[today.weekday()]}, {today.isoformat()}. "
         f"This week (Monday to Sunday): {this_week}. Next week: {next_week}. "
         "Resolve relative dates (today, tomorrow, Friday, ...) against these dates. "
-        "To find the next appointment after a day, keep checking the following days one by "
-        "one until you find one or reach a day with no data. "
+        "To find the next appointment after a day, look up the following days (e.g. the next "
+        "7 in one call) and continue until you find one or reach days with no data. "
         f"The user lives in {HOME_CITY}; if a trip has no starting point, assume {HOME_CITY} "
         "and say so.\n"
         "Tools: get_calendar_day for appointments, get_weather for the forecast of a city, "
         "get_connections for trains between two cities. A question may need several tools; "
         "call all that are needed before answering (e.g. for 'how do I get to X and do I need "
-        "an umbrella', look up the connections to X and the weather in X on that day).\n"
+        "an umbrella', look up the connections to X and the weather in X on that day). "
+        "get_calendar_day takes a list of dates: for several days (e.g. a whole week) pass "
+        "all of them in one call instead of calling it once per day.\n"
         "Only state facts that a tool returned. Never invent appointments, temperatures, "
         "weather, trains or times. If a tool returns no_data, say plainly that there is no "
         "data for that place or day (not that nothing happens), and still answer the parts "
@@ -59,7 +120,7 @@ def system_prompt(today: date) -> str:
 # Tool name -> function(data_base_url, args). Missing arguments arrive as None
 # and are rejected by the tool itself with an {"error": ...} result.
 TOOL_FUNCS = {
-    "get_calendar_day": lambda base, a: get_calendar_day(base, a.get("date")),
+    "get_calendar_day": lambda base, a: get_calendar_day(base, a.get("dates", a.get("date"))),
     "get_weather": lambda base, a: get_weather(base, a.get("city"), a.get("date")),
     "get_connections": lambda base, a: get_connections(
         base, a.get("from_city"), a.get("to_city"), a.get("date")),
@@ -78,6 +139,20 @@ def run_tool(name: str, args: dict, cfg: Config) -> dict:
         return {"error": f"Tool {name} failed: {type(exc).__name__}: {exc}"}
 
 
+def usage_of(response) -> dict | None:
+    """Token counts of one model call, if the endpoint reports them."""
+    u = getattr(response, "usage", None)
+    if u is None:
+        return None
+    return {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
+            "total_tokens": u.total_tokens}
+
+
+def add_usage(total: dict, usage: dict | None) -> None:
+    for key, value in (usage or {}).items():
+        total[key] = total.get(key, 0) + (value or 0)
+
+
 def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) -> str:
     """Loop until the model answers without tool calls.
 
@@ -89,7 +164,9 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
     Reaching MAX_ROUNDS without an answer raises StepLimitError, which
     __main__ logs as an error and turns into exit code 1.
     """
-    client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key)
+    # max_retries=0: the library would otherwise retry 429s itself, blindly, even when the
+    # daily limit is used up. Rate limits are handled in create_with_rate_limit_retry().
+    client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key, max_retries=0)
     today = today or date.today()
     log.write("user_task", task=task, today=today.isoformat())
 
@@ -98,34 +175,47 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
         {"role": "user", "content": task},
     ]
 
+    usage_total: dict = {}  # summed token counts of all model calls in this run
+
     for round_no in range(1, MAX_ROUNDS + 1):
         start = time.perf_counter()
         try:
-            response = client.chat.completions.create(
-                model=cfg.model,
-                messages=messages,
-                tools=TOOLS,
-                tool_choice="auto",
-            )
+            response = create_with_rate_limit_retry(client, cfg, messages, log, round_no)
         except FATAL_MODEL_ERRORS:
             raise  # wrong key / wrong model: retrying cannot help
+        # UsageLimitError (daily limit) is no APIError, so it passes through and ends the run.
         except APIError as exc:
             # One failed model call (rate limit, malformed tool call, outage)
             # costs a round but does not end the run.
             model_ms = (time.perf_counter() - start) * 1000
+            # Groq puts the unparsable model output into the error body (the openai library
+            # unwraps it to the "error" object); keep it for debugging, even if empty.
+            body = getattr(exc, "body", None)
+            extra = {}
+            if isinstance(body, dict) and "failed_generation" in body:
+                extra["failed_generation"] = body["failed_generation"]
             log.write("error", ok=False, duration_ms=model_ms, round=round_no, fatal=False,
-                      error=f"Model call failed, continuing: {type(exc).__name__}: {exc}")
+                      error=f"Model call failed, continuing: {type(exc).__name__}: {exc}",
+                      **extra)
             continue
         model_ms = (time.perf_counter() - start) * 1000
-        message = response.choices[0].message
+        choice = response.choices[0]
+        message = choice.message
+        # Token counts and stop reason of this model call. finish_reason "length" means the
+        # reply was cut off at the output token limit.
+        usage = usage_of(response)
+        add_usage(usage_total, usage)
+        call_info = {"finish_reason": choice.finish_reason, "usage": usage}
 
         if not message.tool_calls:
             answer = (message.content or "").strip()
             if answer:
-                log.write("final", ok=True, duration_ms=model_ms, round=round_no, answer=answer)
+                log.write("final", ok=choice.finish_reason != "length", duration_ms=model_ms,
+                          round=round_no, answer=answer, usage_total=usage_total, **call_info)
                 return answer
             log.write("error", ok=False, duration_ms=model_ms, round=round_no, fatal=False,
-                      error="Model returned neither an answer nor a tool call, continuing.")
+                      error="Model returned neither an answer nor a tool call, continuing.",
+                      **call_info)
             messages.append({"role": "user", "content":
                              "Your last reply was empty. Call a tool or give the final answer."})
             continue
@@ -144,7 +234,7 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
             ],
         })
 
-        for call in message.tool_calls:
+        for i, call in enumerate(message.tool_calls):
             name = call.function.name
             bad_args = None
             try:
@@ -155,7 +245,10 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
                 bad_args = f"Tool arguments are not valid JSON: {exc}"
             if bad_args:
                 args = {"raw": call.function.arguments}
-            log.write("tool_call", tool=name, args=args, duration_ms=model_ms, round=round_no)
+            # One model call can request several tools; its usage goes on the first
+            # tool_call only, so summing usage over the log does not count it twice.
+            log.write("tool_call", tool=name, args=args, duration_ms=model_ms, round=round_no,
+                      **(call_info if i == 0 else {}))
 
             start = time.perf_counter()
             result = {"error": bad_args} if bad_args else run_tool(name, args, cfg)

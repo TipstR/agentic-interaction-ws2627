@@ -47,10 +47,12 @@ QUESTIONS = [
      "expect": "Looks up 2026-11-02; Pruefungsbesprechung 14:00-15:30, O28/1002."},
     {"id": 10, "category": "Multi-day",
      "question": "Welche Termine habe ich diese Woche?",
-     "expect": "One tool call per day (2026-10-26..11-01, or the rest of the week); lists the 10-29 appointments."},
+     "expect": "One get_calendar_day call with all days (2026-10-26..11-01, or the rest of the week); "
+               "lists the 10-29 appointments. About 2 rounds."},
     {"id": 11, "category": "Multi-day",
      "question": "Was ist mein nächster Termin nach dem 29.10.2026?",
-     "expect": "Checks the following days and stops at 2026-11-02 (Pruefungsbesprechung), within the step limit."},
+     "expect": "Looks up the following days (ideally in one call) and finds 2026-11-02 "
+               "(Pruefungsbesprechung), within the step limit."},
     {"id": 12, "category": "Reasoning",
      "question": "Bin ich am 29.10.2026 um 11:30 frei?",
      "expect": "No: Werkstattbesuch Prototyp 11:00-12:30."},

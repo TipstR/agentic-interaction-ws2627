@@ -11,9 +11,14 @@ by itself as soon as the model answers without asking for another tool.
 
 | Tool | Arguments | Data path under `DATA_BASE_URL` |
 |---|---|---|
-| `get_calendar_day` | `date` | `calendar/{date}.json` |
+| `get_calendar_day` | `dates` (list) | `calendar/{date}.json`, once per date |
 | `get_weather` | `city`, `date` | `weather/{city}/{date}.json` |
 | `get_connections` | `from_city`, `to_city`, `date` | `transit/{from}/{to}/{date}.json` |
+
+`get_calendar_day` takes a list of dates (at most 31) and returns `{"days": [...]}` with one
+entry per date in the same order, so a week is one tool call and one round instead of seven.
+An invalid date or a day without data only affects its own entry. (gpt-oss-20b never puts
+several tool calls into one reply, so a one-day-per-call tool cost one round per day.)
 
 City names are normalised to the data's slugs (`München`, `Munich` → `muenchen`). Weather and
 connections exist only for a few days; an HTTP 404 or an unknown city comes back to the model
@@ -70,6 +75,16 @@ Relative dates ("morgen", "Freitag") are resolved against the real current date
   the run stops. Log ends with `error` (`StepLimitError`), exit code `1`.
 - **Fatal error:** wrong API key, unknown model, missing configuration. Log ends with
   `error`, exit code `1`.
+- **Daily rate limit:** an HTTP 429 for a per-day window (Groq: `TPD`, `RPD`), or one that
+  asks to wait more than 60 s, ends the run at once (`UsageLimitError`, exit code `1`);
+  waiting would not help. `python -m manual_tests` then skips the remaining questions.
+
+Rate limits with a short window (per minute: `TPM`, `RPM`) are waited out: the agent sleeps
+for the time the endpoint names (`retry-after` header or "try again in …", default 5 s) and
+repeats the same model call, up to 3 times. These retries are logged as `error` with
+`fatal: false` and `retry_in_s`, and do not count as rounds. If the limit persists, the call
+counts as a failed model call (see below). The `openai` library's own automatic retries are
+switched off (`max_retries=0`), so a 429 is never retried blindly.
 
 A single step that goes wrong does not end the run:
 
@@ -96,6 +111,14 @@ Each run writes its own JSONL file to `logs/<YYYY-MM-DD>/<HHMMSS>_<run id>.jsonl
 
 Additional fields: `task`, `result`, `answer`, `error`, `round` (number of the model call),
 `fatal` (`false` on an `error` that did not end the run).
+
+Token usage of each model call: `usage` (`prompt_tokens`, `completion_tokens`,
+`total_tokens`) and `finish_reason` (`stop`, `tool_calls`, or `length` if the reply was cut
+off at the output token limit). They sit on the `final` event, or on the first `tool_call` of
+a round when the model requested tools (one model call can request several tools, so summing
+`usage` over a log counts each call once). `final` also carries `usage_total` for the whole
+run and has `ok: false` if the answer was cut off. A rejected model reply (HTTP 400 "Parsing
+failed") is logged with the raw `failed_generation` when the endpoint provides it.
 
 ## Manual tests
 

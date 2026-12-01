@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import date, datetime
 
-from agent.agent import run_agent
+from agent.agent import UsageLimitError, run_agent
 from agent.config import REPO_ROOT, load_config
 from agent.runlog import RunLog
 
@@ -22,6 +22,9 @@ DEFAULT_TODAY = "2026-10-28"  # a Wednesday inside the mock calendar range
 
 
 def summarize_result(result: dict) -> str:
+    days = result.get("days")
+    if isinstance(days, list):  # get_calendar_day: one entry per requested date
+        return "; ".join(f"{d.get('date')}: {summarize_result(d)}" for d in days)
     if "error" in result:
         return f"error: {result['error']}"
     if result.get("no_data"):
@@ -39,19 +42,23 @@ def summarize_result(result: dict) -> str:
 
 def read_log(path) -> dict:
     """Pull tool calls, rounds and errors out of one run's JSONL log."""
-    calls, errors, rounds = [], [], 0
+    calls, errors, rounds, tokens = [], [], 0, 0
     if not path.exists():
-        return {"calls": calls, "errors": errors, "rounds": rounds}
+        return {"calls": calls, "errors": errors, "rounds": rounds, "tokens": tokens}
     for line in path.read_text(encoding="utf-8").splitlines():
         rec = json.loads(line)
         rounds = max(rounds, rec.get("round") or 0)
+        tokens += (rec.get("usage") or {}).get("total_tokens") or 0
+        if rec.get("finish_reason") == "length":
+            errors.append(f"Round {rec.get('round')}: reply cut off at the output token limit.")
         if rec["event"] == "tool_result":
             args = rec.get("args") or {}
-            arg = ", ".join(str(v) for v in args.values())
+            arg = ", ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v)
+                            for v in args.values())
             calls.append(f"{rec['tool']}({arg}) -> {summarize_result(rec.get('result') or {})}")
         elif rec["event"] == "error":
             errors.append(rec.get("error", ""))
-    return {"calls": calls, "errors": errors, "rounds": rounds}
+    return {"calls": calls, "errors": errors, "rounds": rounds, "tokens": tokens}
 
 
 def md_cell(text: str) -> str:
@@ -68,12 +75,12 @@ def write_report(results: list[dict], model: str, today: date, started: datetime
         "",
         "## Summary",
         "",
-        "| # | Category | Question | Status | Rounds | Tool calls |",
-        "|---|---|---|---|---|---|",
+        "| # | Category | Question | Status | Rounds | Tool calls | Tokens | Errors |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         lines.append(f"| {r['id']} | {r['category']} | {md_cell(r['question'])} | {r['status']} "
-                     f"| {r['rounds']} | {len(r['calls'])} |")
+                     f"| {r['rounds']} | {len(r['calls'])} | {r['tokens']} | {len(r['errors'])} |")
 
     for r in results:
         lines += [
@@ -95,7 +102,8 @@ def write_report(results: list[dict], model: str, today: date, started: datetime
             lines += [f"- {md_cell(e)}" for e in r["errors"]]
         lines += [
             "",
-            f"Status: {r['status']} · Rounds: {r['rounds']} · {r['duration_s']:.1f} s · "
+            f"Status: {r['status']} · Rounds: {r['rounds']} · Tokens: {r['tokens']} · "
+            f"{r['duration_s']:.1f} s · "
             f"Log: `{r['log']}`",
             "",
             "**Verdict:** ☐ pass ☐ fail · **Notes:**",
@@ -132,16 +140,23 @@ def main() -> int:
     for i, q in enumerate(questions, 1):
         log = RunLog(cfg.model)
         t0 = time.perf_counter()
+        limit_hit = False
         try:
             answer, status = run_agent(q["question"], cfg, log, today), "ok"
         except Exception as exc:  # record and carry on with the next question
             answer, status = f"{type(exc).__name__}: {exc}", "error"
             log.write("error", ok=False, error=answer)
+            limit_hit = isinstance(exc, UsageLimitError)
         info = read_log(log.path)
         results.append({**q, **info, "answer": answer, "status": status,
                         "duration_s": time.perf_counter() - t0,
                         "log": log.path.relative_to(REPO_ROOT).as_posix()})
-        print(f"[{i:02d}/{len(questions)}] {status:5} {info['rounds']} rounds  {q['question']}")
+        print(f"[{i:02d}/{len(questions)}] {status:5} {info['rounds']} rounds "
+              f"{info['tokens']:>6} tok  {len(info['errors'])} err  {q['question']}")
+        if limit_hit:  # every further question would fail the same way
+            print(f"\nDaily rate limit reached, skipping the remaining "
+                  f"{len(questions) - i} questions.")
+            break
 
     path = write_report(results, cfg.model, today, started)
     print(f"\nReport: {path}")

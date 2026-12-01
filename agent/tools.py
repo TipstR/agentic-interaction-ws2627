@@ -11,26 +11,35 @@ from datetime import date
 
 import httpx
 
+MAX_DATES = 31  # upper bound for one get_calendar_day call (one HTTP request per day)
+
 # What the model sees: name, purpose and parameters (JSON Schema).
 GET_CALENDAR_DAY = {
     "type": "function",
     "function": {
         "name": "get_calendar_day",
         "description": (
-            "Returns all appointments in the user's calendar for exactly one day "
-            "(title, start and end time, all-day flag, location). "
+            "Returns the appointments in the user's calendar for one or more days "
+            "(title, start and end time, all-day flag, location), as a list with one entry "
+            "per requested day, in the same order. "
             "Call it whenever a question concerns what is scheduled on a date. "
-            "For several days, call it once per day."
+            "For several days (a week, 'the next appointment after ...'), pass all the days "
+            "in a single call. A day with no_data=true has no calendar data; that is "
+            "unknown, not a free day."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "The day to look up, ISO format YYYY-MM-DD, e.g. 2026-10-29.",
+                "dates": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_DATES,
+                    "description": "The days to look up, ISO format YYYY-MM-DD, "
+                                   "e.g. [\"2026-10-29\"] or [\"2026-10-26\", \"2026-10-27\"].",
                 },
             },
-            "required": ["date"],
+            "required": ["dates"],
             "additionalProperties": False,
         },
     },
@@ -135,17 +144,32 @@ def fetch(url: str) -> dict | None:
     return response.json()
 
 
-def get_calendar_day(data_base_url: str, date_str: str) -> dict:
-    """Fetch {DATA_BASE_URL}/calendar/{YYYY-MM-DD}.json."""
+def calendar_day(data_base_url: str, date_str) -> dict:
+    """Fetch {DATA_BASE_URL}/calendar/{YYYY-MM-DD}.json for one day."""
     day = parse_date(date_str)
     if day is None:
-        return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+        return {"date": date_str, "error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
 
     data = fetch(f"{data_base_url}/calendar/{day.isoformat()}.json")
     if data is None:
         return {"date": day.isoformat(), "no_data": True,
                 "message": "The calendar has no data for this day (HTTP 404)."}
     return data
+
+
+def get_calendar_day(data_base_url: str, dates) -> dict:
+    """Look up several days in one tool call: {"days": [one result per date]}.
+
+    An invalid date or a missing day only affects its own entry. A single date
+    string is accepted too, in case the model sends one instead of a list.
+    """
+    if isinstance(dates, str):
+        dates = [dates]
+    if not isinstance(dates, list) or not dates:
+        return {"error": "'dates' must be a non-empty list of YYYY-MM-DD strings."}
+    if len(dates) > MAX_DATES:
+        return {"error": f"Too many dates ({len(dates)}); at most {MAX_DATES} per call."}
+    return {"days": [calendar_day(data_base_url, d) for d in dates]}
 
 
 def get_weather(data_base_url: str, city: str, date_str: str) -> dict:
