@@ -24,7 +24,7 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    log = RunLog(cfg.model)
+    log = RunLog(cfg.model, cfg.condition)
     try:
         answer = run_agent(task, cfg, log)
     except Exception as exc:

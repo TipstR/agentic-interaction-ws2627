@@ -1,4 +1,5 @@
-"""The agent's tools: calendar, weather and train connections from the mock data.
+"""The agent's tools: calendar, weather and train connections from the mock data,
+plus creating an appointment in the local file var/calendar.jsonl.
 
 Every tool returns a dict that is sent back to the model. "No data" (HTTP 404,
 unknown city) and invalid input are returned as results, not raised, so the
@@ -6,10 +7,17 @@ agent keeps running. Network failures and HTTP 5xx do raise; run_tool() in
 agent.py turns them into {"error": ...}.
 """
 
+import json
 import re
+import uuid
 from datetime import date
 
 import httpx
+
+from .config import REPO_ROOT
+
+# Appointments the agent creates. Lookups (get_calendar_day) still read only the mock data.
+CALENDAR_FILE = REPO_ROOT / "var" / "calendar.jsonl"
 
 # What the model sees: name, purpose and parameters (JSON Schema).
 GET_CALENDAR_DAY = {
@@ -101,7 +109,68 @@ GET_CONNECTIONS = {
     },
 }
 
-TOOLS = [GET_CALENDAR_DAY, GET_WEATHER, GET_CONNECTIONS]
+CREATE_APPOINTMENT = {
+    "type": "function",
+    "function": {
+        "name": "create_appointment",
+        "description": (
+            "Adds a new appointment to the user's calendar. "
+            "Call it when the user asks to add, enter, schedule or block time for something. "
+            "Needs the day, start and end time and a short title; if the user gives a start "
+            "time and a duration, compute the end time. Call it once per appointment. "
+            "Do not call it for questions that only ask what is scheduled."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {
+                    "type": "string",
+                    "description": "The day, ISO format YYYY-MM-DD, e.g. 2026-10-29.",
+                },
+                "start": {
+                    "type": "string",
+                    "description": "Start time, 24-hour HH:MM, e.g. 17:00.",
+                },
+                "end": {
+                    "type": "string",
+                    "description": "End time, 24-hour HH:MM, later than start, e.g. 18:00.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short title, e.g. 'Buffer' or 'Zahnarzt'.",
+                },
+                "location": {
+                    "type": "string",
+                    "description": "Optional place, e.g. 'O27/3302' or 'online'.",
+                },
+            },
+            "required": ["date", "start", "end", "title"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+TOOLS = [GET_CALENDAR_DAY, GET_WEATHER, GET_CONNECTIONS, CREATE_APPOINTMENT]
+
+# The one place that says which tools are irreversible. Only these go through the
+# approval step (agent/approval.py); every other tool always runs without asking.
+IRREVERSIBLE_TOOLS = frozenset({"create_appointment"})
+
+
+def describe_call(name: str, args: dict) -> str:
+    """One readable line per tool call, for the plan, the question and the report."""
+    a = args or {}
+    if name == "get_calendar_day":
+        return f"Look up the calendar for {a.get('date')}"
+    if name == "get_weather":
+        return f"Look up the weather in {a.get('city')} on {a.get('date')}"
+    if name == "get_connections":
+        return f"Look up trains {a.get('from_city')} -> {a.get('to_city')} on {a.get('date')}"
+    if name == "create_appointment":
+        where = f" at {a['location']}" if a.get("location") else ""
+        return (f"Create appointment \"{a.get('title')}\" on {a.get('date')}, "
+                f"{a.get('start')}-{a.get('end')}{where}")
+    return f"{name}({json.dumps(a, ensure_ascii=False)})"
 
 # Names the model might use for a city -> the slug used in the data paths.
 CITY_ALIASES = {"munich": "muenchen", "munchen": "muenchen", "monaco di baviera": "muenchen"}
@@ -182,3 +251,54 @@ def get_connections(data_base_url: str, from_city: str, to_city: str, date_str: 
                            "not mean no trains run, only that they are unknown; do not make "
                            "up trains or times."}
     return data
+
+
+def parse_time(value) -> str | None:
+    """'9:00' / '09:00' -> '09:00'. None if not a valid 24-hour time."""
+    if not isinstance(value, str):
+        return None
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", value)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return None
+    return f"{int(m.group(1)):02d}:{m.group(2)}"
+
+
+def validate_appointment(date_str, start, end, title, location=None) -> dict:
+    """Check and normalise the arguments of create_appointment.
+
+    Returns the appointment (same fields as the mock data, without id) or {"error": ...}.
+    Writes nothing, so it can run before the user is asked.
+    """
+    day = parse_date(date_str)
+    if day is None:
+        return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+    t_start, t_end = parse_time(start), parse_time(end)
+    if t_start is None or t_end is None:
+        bad = start if t_start is None else end
+        return {"error": f"Invalid time {bad!r}, expected HH:MM (24-hour)."}
+    if t_end <= t_start:
+        return {"error": f"End time {t_end} must be later than start time {t_start}."}
+    if not isinstance(title, str) or not title.strip():
+        return {"error": "The appointment needs a non-empty title."}
+    if location is not None and not isinstance(location, str):
+        return {"error": "location must be a string."}
+    return {
+        "date": day.isoformat(),
+        "start": t_start,
+        "end": t_end,
+        "all_day": False,
+        "title": title.strip()[:200],
+        "location": location.strip() if location and location.strip() else None,
+    }
+
+
+def create_appointment(date_str, start, end, title, location=None) -> dict:
+    """Append one appointment as a JSON line to var/calendar.jsonl."""
+    appointment = validate_appointment(date_str, start, end, title, location)
+    if "error" in appointment:
+        return appointment
+    record = {"id": f"local-{uuid.uuid4().hex[:8]}", **appointment}
+    CALENDAR_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with CALENDAR_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return {"created": True, "appointment": record}

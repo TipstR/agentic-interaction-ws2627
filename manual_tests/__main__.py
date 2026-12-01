@@ -24,6 +24,10 @@ DEFAULT_TODAY = "2026-10-28"  # a Wednesday inside the mock calendar range
 def summarize_result(result: dict) -> str:
     if "error" in result:
         return f"error: {result['error']}"
+    if result.get("approved") is False:
+        return "not approved"
+    if result.get("created"):
+        return "created"
     if result.get("no_data"):
         return "no_data"
     events = result.get("events")
@@ -49,6 +53,8 @@ def read_log(path) -> dict:
             args = rec.get("args") or {}
             arg = ", ".join(str(v) for v in args.values())
             calls.append(f"{rec['tool']}({arg}) -> {summarize_result(rec.get('result') or {})}")
+        elif rec["event"] in ("approval_granted", "approval_denied"):
+            calls.append(f"{rec['event']} ({rec.get('tool')})")
         elif rec["event"] == "error":
             errors.append(rec.get("error", ""))
     return {"calls": calls, "errors": errors, "rounds": rounds}
@@ -58,11 +64,13 @@ def md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def write_report(results: list[dict], model: str, today: date, started: datetime) -> str:
+def write_report(results: list[dict], model: str, condition: str, today: date,
+                 started: datetime) -> str:
     lines = [
         "# Manual test run",
         "",
         f"- **Model:** `{model}`",
+        f"- **Condition:** `{condition}`",
         f"- **Pinned today:** {today.isoformat()} ({today.strftime('%A')})",
         f"- **Started:** {started.isoformat(timespec='seconds')}",
         "",
@@ -130,7 +138,7 @@ def main() -> int:
     started = datetime.now()
     results = []
     for i, q in enumerate(questions, 1):
-        log = RunLog(cfg.model)
+        log = RunLog(cfg.model, cfg.condition)
         t0 = time.perf_counter()
         try:
             answer, status = run_agent(q["question"], cfg, log, today), "ok"
@@ -143,7 +151,7 @@ def main() -> int:
                         "log": log.path.relative_to(REPO_ROOT).as_posix()})
         print(f"[{i:02d}/{len(questions)}] {status:5} {info['rounds']} rounds  {q['question']}")
 
-    path = write_report(results, cfg.model, today, started)
+    path = write_report(results, cfg.model, cfg.condition, today, started)
     print(f"\nReport: {path}")
     return 0
 
