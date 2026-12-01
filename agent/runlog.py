@@ -10,9 +10,10 @@ LOG_DIR = REPO_ROOT / "logs"
 
 
 class RunLog:
-    def __init__(self, model: str):
+    def __init__(self, model: str, condition: str):
         self.run_id = uuid.uuid4().hex
         self.model = model
+        self.condition = condition
         now = datetime.now()
         day_dir = LOG_DIR / now.strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
@@ -20,10 +21,12 @@ class RunLog:
 
     def write(self, event: str, *, ok: bool = True, duration_ms: float | None = None,
               tool: str | None = None, args: dict | None = None, **extra) -> None:
-        """event is one of: user_task, tool_call, tool_result, final, error."""
+        """event is one of: user_task, tool_call, tool_result, final, error, and in the
+        preview condition approval_request, approval_granted, approval_denied."""
         record = {
             "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds"),
             "run_id": self.run_id,
+            "condition": self.condition,
             "event": event,
             "tool": tool,
             "args": args,

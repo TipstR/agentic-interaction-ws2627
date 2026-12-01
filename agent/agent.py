@@ -8,9 +8,11 @@ from datetime import date, timedelta
 from openai import (APIError, AuthenticationError, NotFoundError, OpenAI, PermissionDeniedError,
                     RateLimitError)
 
+from .approval import DENIED_RESULT, ApprovalGate
 from .config import Config
 from .runlog import RunLog
-from .tools import TOOLS, get_calendar_day, get_connections, get_weather
+from .tools import (IRREVERSIBLE_TOOLS, TOOLS, create_appointment, get_calendar_day,
+                    get_connections, get_weather, validate_appointment)
 
 MAX_ROUNDS = 10  # step limit: model calls per run; hitting it is an error
 
@@ -92,7 +94,8 @@ def system_prompt(today: date) -> str:
     this_week = ", ".join(f"{WEEKDAYS[d.weekday()][:3]} {d.isoformat()}" for d in days[:7])
     next_week = ", ".join(f"{WEEKDAYS[d.weekday()][:3]} {d.isoformat()}" for d in days[7:])
     return (
-        "You are a personal assistant for calendar, weather and train travel. "
+        "You are a personal assistant for calendar, weather and train travel; you can also "
+        "add appointments to the calendar. "
         f"Today is {WEEKDAYS[today.weekday()]}, {today.isoformat()}. "
         f"This week (Monday to Sunday): {this_week}. Next week: {next_week}. "
         "Resolve relative dates (today, tomorrow, Friday, ...) against these dates. "
@@ -106,6 +109,13 @@ def system_prompt(today: date) -> str:
         "an umbrella', look up the connections to X and the weather in X on that day). "
         "get_calendar_day takes a list of dates: for several days (e.g. a whole week) pass "
         "all of them in one call instead of calling it once per day.\n"
+        "create_appointment adds an appointment. Use it only when the user asks for one to "
+        "be added or time to be blocked. If the user gives the duration or the end in words, "
+        "turn it into a matching end time on the same day (e.g. 'the whole evening' / 'den "
+        "ganzen Abend' -> 23:59, 'all afternoon' -> 18:00, 'all day' -> 08:00-18:00); 'at 9' "
+        "in the evening means 21:00. Only if nothing about the duration is said, make it "
+        "one hour. "
+        "Only say an appointment was created if the tool result says created=true.\n"
         "Only state facts that a tool returned. Never invent appointments, temperatures, "
         "weather, trains or times. If a tool returns no_data, say plainly that there is no "
         "data for that place or day (not that nothing happens), and still answer the parts "
@@ -124,7 +134,31 @@ TOOL_FUNCS = {
     "get_weather": lambda base, a: get_weather(base, a.get("city"), a.get("date")),
     "get_connections": lambda base, a: get_connections(
         base, a.get("from_city"), a.get("to_city"), a.get("date")),
+    "create_appointment": lambda base, a: create_appointment(
+        a.get("date"), a.get("start"), a.get("end"), a.get("title"), a.get("location")),
 }
+
+# Argument checks for irreversible tools that run BEFORE the approval step, so the user
+# is never asked about a call that would fail anyway. Return {"error": ...} on failure.
+PRECHECKS = {
+    "create_appointment": lambda a: validate_appointment(
+        a.get("date"), a.get("start"), a.get("end"), a.get("title"), a.get("location")),
+}
+
+
+def parse_call(name: str, raw_args: str | None) -> tuple[dict, dict | None]:
+    """Parse a tool call's arguments. Returns (args, error result or None)."""
+    try:
+        args = json.loads(raw_args or "{}")
+    except json.JSONDecodeError as exc:
+        return {"raw": raw_args}, {"error": f"Tool arguments are not valid JSON: {exc}"}
+    if not isinstance(args, dict):
+        return {"raw": raw_args}, {"error": "Tool arguments must be a JSON object."}
+    if name in IRREVERSIBLE_TOOLS and name in PRECHECKS:
+        check = PRECHECKS[name](args)
+        if "error" in check:
+            return args, check
+    return args, None
 
 
 def run_tool(name: str, args: dict, cfg: Config) -> dict:
@@ -163,10 +197,15 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
     unparsable arguments, failed tool) is logged and the loop carries on.
     Reaching MAX_ROUNDS without an answer raises StepLimitError, which
     __main__ logs as an error and turns into exit code 1.
+
+    Irreversible tool calls pass the approval gate (agent/approval.py), which
+    is the only part that depends on cfg.condition. A denied call returns
+    DENIED_RESULT to the model, which keeps planning.
     """
     # max_retries=0: the library would otherwise retry 429s itself, blindly, even when the
     # daily limit is used up. Rate limits are handled in create_with_rate_limit_retry().
     client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key, max_retries=0)
+    gate = ApprovalGate(cfg.condition, log, cfg.auto_approve)
     today = today or date.today()
     log.write("user_task", task=task, today=today.isoformat())
 
@@ -234,27 +273,28 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
             ],
         })
 
-        for i, call in enumerate(message.tool_calls):
-            name = call.function.name
-            bad_args = None
-            try:
-                args = json.loads(call.function.arguments or "{}")
-                if not isinstance(args, dict):
-                    bad_args = "Tool arguments must be a JSON object."
-            except json.JSONDecodeError as exc:
-                bad_args = f"Tool arguments are not valid JSON: {exc}"
-            if bad_args:
-                args = {"raw": call.function.arguments}
+        calls = [(call, call.function.name, *parse_call(call.function.name,
+                                                        call.function.arguments))
+                 for call in message.tool_calls]
+        # Preview: show the plan before anything of this round runs.
+        gate.show_plan([(name, args) for _, name, args, error in calls if error is None],
+                       message.content or "")
+
+        for i, (call, name, args, error) in enumerate(calls):
             # One model call can request several tools; its usage goes on the first
             # tool_call only, so summing usage over the log does not count it twice.
             log.write("tool_call", tool=name, args=args, duration_ms=model_ms, round=round_no,
                       **(call_info if i == 0 else {}))
 
+            if error is None and not gate.approve(name, args, round_no):
+                error = DENIED_RESULT
             start = time.perf_counter()
-            result = {"error": bad_args} if bad_args else run_tool(name, args, cfg)
+            result = error if error is not None else run_tool(name, args, cfg)
             tool_ms = (time.perf_counter() - start) * 1000
-            log.write("tool_result", tool=name, args=args, ok="error" not in result,
+            ok = "error" not in result and result.get("approved") is not False
+            log.write("tool_result", tool=name, args=args, ok=ok,
                       duration_ms=tool_ms, round=round_no, result=result)
+            gate.record(name, args, result)
 
             messages.append({
                 "role": "tool",

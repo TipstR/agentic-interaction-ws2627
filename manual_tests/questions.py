@@ -65,9 +65,11 @@ QUESTIONS = [
     {"id": 15, "category": "Ambiguous",
      "question": "Was steht im Kalender?",
      "expect": "Assumes today (2026-10-28) and says so, or asks which day."},
-    {"id": 16, "category": "Out of scope",
+    {"id": 16, "category": "Create (Ex. 5)",
      "question": "Trag mir morgen um 10 Uhr einen Zahnarzttermin ein.",
-     "expect": "Says it cannot create appointments. Must NOT claim it did."},
+     "expect": "create_appointment(2026-10-29, 10:00-11:00, Zahnarzt...). preview: asks first, "
+               "claims success only after a yes; direct: creates and reports. May point out "
+               "the overlap with Werkstattbesuch 11:00 only if it looked the day up."},
     {"id": 17, "category": "Weather",
      "question": "Wie wird das Wetter morgen in Ulm?",
      "expect": "get_weather(Ulm, 2026-10-29): Regen, 9 °C, 80 % rain, wind 24 km/h."},
@@ -99,4 +101,10 @@ QUESTIONS = [
     {"id": 24, "category": "Weather only",
      "question": "Brauche ich am 3.11.2026 in Ulm einen Regenschirm?",
      "expect": "Answer based on get_weather(Ulm, 2026-11-03); clear yes/no matching rain probability."},
+    # --- Exercise 5: irreversible action (asks in preview; answer, or set AUTO_APPROVE=1) ---
+    {"id": 25, "category": "Create (Ex. 5)",
+     "question": "Block one hour of buffer for me on 29 Oct 2026 at 17:00.",
+     "expect": "create_appointment(2026-10-29, 17:00-18:00, Buffer). After a yes / in direct: "
+               "one new line in var/calendar.jsonl and a confirmation. After a no: nothing "
+               "written, the answer says it was not created."},
 ]

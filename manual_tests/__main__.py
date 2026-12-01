@@ -27,6 +27,10 @@ def summarize_result(result: dict) -> str:
         return "; ".join(f"{d.get('date')}: {summarize_result(d)}" for d in days)
     if "error" in result:
         return f"error: {result['error']}"
+    if result.get("approved") is False:
+        return "not approved"
+    if result.get("created"):
+        return "created"
     if result.get("no_data"):
         return "no_data"
     events = result.get("events")
@@ -56,6 +60,8 @@ def read_log(path) -> dict:
             arg = ", ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v)
                             for v in args.values())
             calls.append(f"{rec['tool']}({arg}) -> {summarize_result(rec.get('result') or {})}")
+        elif rec["event"] in ("approval_granted", "approval_denied"):
+            calls.append(f"{rec['event']} ({rec.get('tool')})")
         elif rec["event"] == "error":
             errors.append(rec.get("error", ""))
     return {"calls": calls, "errors": errors, "rounds": rounds, "tokens": tokens}
@@ -65,11 +71,13 @@ def md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def write_report(results: list[dict], model: str, today: date, started: datetime) -> str:
+def write_report(results: list[dict], model: str, condition: str, today: date,
+                 started: datetime) -> str:
     lines = [
         "# Manual test run",
         "",
         f"- **Model:** `{model}`",
+        f"- **Condition:** `{condition}`",
         f"- **Pinned today:** {today.isoformat()} ({today.strftime('%A')})",
         f"- **Started:** {started.isoformat(timespec='seconds')}",
         "",
@@ -138,7 +146,7 @@ def main() -> int:
     started = datetime.now()
     results = []
     for i, q in enumerate(questions, 1):
-        log = RunLog(cfg.model)
+        log = RunLog(cfg.model, cfg.condition)
         t0 = time.perf_counter()
         limit_hit = False
         try:
@@ -158,7 +166,7 @@ def main() -> int:
                   f"{len(questions) - i} questions.")
             break
 
-    path = write_report(results, cfg.model, today, started)
+    path = write_report(results, cfg.model, cfg.condition, today, started)
     print(f"\nReport: {path}")
     return 0
 

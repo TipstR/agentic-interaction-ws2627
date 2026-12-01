@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="ClaudeCodeEditorTabs">
+    <option name="activeSessionId" value="a12d09f9-e642-45f5-b50f-df4590da8bf3" />
+    <option name="openSessionIds">
+      <list>
+        <option value="46b3f61e-a2f5-4f78-8029-403e5566f552" />
+        <option value="a12d09f9-e642-45f5-b50f-df4590da8bf3" />
+      </list>
+    </option>
+    <option name="sessionPaths">
+      <map>
+        <entry key="46b3f61e-a2f5-4f78-8029-403e5566f552" value="/sessions/477d11af-06c2-46e1-9ac3-f44cd4cafaa0" />
+        <entry key="a12d09f9-e642-45f5-b50f-df4590da8bf3" value="/sessions/8ee6592d-2b3f-414c-8f85-2cc359df5c6a" />
+      </map>
+    </option>
+    <option name="sessionTitles">
+      <map>
+        <entry key="46b3f61e-a2f5-4f78-8029-403e5566f552" value="Task and PDF reference" />
+        <entry key="a12d09f9-e642-45f5-b50f-df4590da8bf3" value="Misc.xml IDE configuration" />
+      </map>
+    </option>
+  </component>
+</project>
