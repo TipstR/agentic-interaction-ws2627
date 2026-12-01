@@ -4,3 +4,7 @@ __pycache__/
 logs/
 test_runs/
 var/
+
+# Per-machine IDE state
+.idea/agentic-interaction.iml
+.idea/claudeCodeEditorTabs.xml
