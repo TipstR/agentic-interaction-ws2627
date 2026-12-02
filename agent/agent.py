@@ -4,9 +4,10 @@ import json
 import re
 import time
 from datetime import date, timedelta
+from typing import NamedTuple
 
-from openai import (APIError, AuthenticationError, NotFoundError, OpenAI, PermissionDeniedError,
-                    RateLimitError)
+from openai import (APIError, AuthenticationError, NotFoundError, OpenAI,
+                    PermissionDeniedError, RateLimitError)
 
 from .approval import DENIED_RESULT, ApprovalGate
 from .config import Config
@@ -14,19 +15,12 @@ from .runlog import RunLog
 from .tools import (IRREVERSIBLE_TOOLS, TOOLS, create_appointment, get_calendar_day,
                     get_connections, get_weather, validate_appointment)
 
+# --- Constants ---
+
 MAX_ROUNDS = 10  # step limit: model calls per run; hitting it is an error
 
 # Model errors that no retry can fix.
 FATAL_MODEL_ERRORS = (AuthenticationError, PermissionDeniedError, NotFoundError)
-
-
-class StepLimitError(RuntimeError):
-    """The run used up MAX_ROUNDS model calls without a final answer."""
-
-
-class UsageLimitError(RuntimeError):
-    """A long-window rate limit (per day or longer) is used up: waiting makes no sense."""
-
 
 # Rate limits (HTTP 429). Groq names the window in the message, e.g.
 # "... on tokens per minute (TPM) ... Please try again in 7.66s" or "... per day (TPD) ...".
@@ -38,6 +32,47 @@ TRY_AGAIN_IN = re.compile(r"try again in ((?:\d+h)?(?:\d+m(?!s))?(?:[\d.]+(?:ms|
 DURATION_PART = re.compile(r"([\d.]+)(h|ms|m|s)")
 UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
 
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+HOME_CITY = "Ulm"  # the user's home (context.json of the mock data)
+
+
+class StepLimitError(RuntimeError):
+    """The run used up MAX_ROUNDS model calls without a final answer."""
+
+
+class UsageLimitError(RuntimeError):
+    """A long-window rate limit (per day or longer) is used up: waiting makes no sense."""
+
+
+def elapsed_ms(start: float) -> float:
+    """Milliseconds since `start` (a time.perf_counter() value)."""
+    return (time.perf_counter() - start) * 1000
+
+
+# --- Rate limits ---
+
+def _wait_from_header(exc: RateLimitError) -> float | None:
+    """The Retry-After header in seconds, if present and a number."""
+    if exc.response is None:
+        return None
+    header = exc.response.headers.get("retry-after")
+    if not header:
+        return None
+    try:
+        return float(header)
+    except ValueError:
+        return None
+
+
+def _wait_from_message(text: str) -> float | None:
+    """Parse "try again in 1m2.5s" (or "7.66s", "450ms", ...) into seconds."""
+    match = TRY_AGAIN_IN.search(text)
+    if not match or not match.group(1):
+        return None
+    parts = DURATION_PART.findall(match.group(1))
+    return sum(float(number) * UNIT_SECONDS[unit] for number, unit in parts)
+
 
 def rate_limit_wait(exc: RateLimitError) -> float | None:
     """Seconds to wait before retrying, or None if the limit will not reset soon
@@ -45,17 +80,16 @@ def rate_limit_wait(exc: RateLimitError) -> float | None:
     text = str(exc)
     if LONG_WINDOW.search(text):
         return None
-    wait = None
-    header = exc.response.headers.get("retry-after") if exc.response is not None else None
-    try:
-        wait = float(header) if header else None
-    except ValueError:
-        pass
-    if wait is None and (m := TRY_AGAIN_IN.search(text)) and m.group(1):
-        wait = sum(float(n) * UNIT_SECONDS[u] for n, u in DURATION_PART.findall(m.group(1)))
+
+    wait = _wait_from_header(exc)
+    if wait is None:
+        wait = _wait_from_message(text)
     if wait is None:
         wait = DEFAULT_RATE_LIMIT_WAIT_S
-    return None if wait > MAX_RATE_LIMIT_WAIT_S else wait + 0.5  # small safety margin
+
+    if wait > MAX_RATE_LIMIT_WAIT_S:
+        return None
+    return wait + 0.5  # small safety margin
 
 
 def create_with_rate_limit_retry(client: OpenAI, cfg: Config, messages: list, log: RunLog,
@@ -71,21 +105,18 @@ def create_with_rate_limit_retry(client: OpenAI, cfg: Config, messages: list, lo
         except RateLimitError as exc:
             wait = rate_limit_wait(exc)
             if wait is None:
-                raise UsageLimitError(f"Rate limit that does not reset soon, giving up: {exc}") \
-                    from exc
+                message = f"Rate limit that does not reset soon, giving up: {exc}"
+                raise UsageLimitError(message) from exc
             if attempt == MAX_RATE_LIMIT_RETRIES:
                 raise  # still limited: handled like any failed model call (costs one round)
-            log.write("error", ok=False, duration_ms=(time.perf_counter() - start) * 1000,
-                      round=round_no, fatal=False, retry_in_s=round(wait, 2),
+
+            log.write("error", ok=False, duration_ms=elapsed_ms(start), round=round_no,
+                      fatal=False, retry_in_s=round(wait, 2),
                       error=f"Rate limit (short window), retrying in {wait:.1f} s: {exc}")
             time.sleep(wait)
 
 
-WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-
-
-HOME_CITY = "Ulm"  # the user's home (context.json of the mock data)
-
+# --- System prompt ---
 
 def system_prompt(today: date) -> str:
     # Spell out the dates of this week and the next: small models get weekday arithmetic wrong.
@@ -127,22 +158,44 @@ def system_prompt(today: date) -> str:
     )
 
 
-# Tool name -> function(data_base_url, args). Missing arguments arrive as None
+# --- Tools ---
+# Each function takes (data_base_url, args). Missing arguments arrive as None
 # and are rejected by the tool itself with an {"error": ...} result.
+
+def _run_get_calendar_day(base: str, args: dict) -> dict:
+    dates = args.get("dates", args.get("date"))  # tolerate a single "date" too
+    return get_calendar_day(base, dates)
+
+
+def _run_get_weather(base: str, args: dict) -> dict:
+    return get_weather(base, args.get("city"), args.get("date"))
+
+
+def _run_get_connections(base: str, args: dict) -> dict:
+    return get_connections(base, args.get("from_city"), args.get("to_city"), args.get("date"))
+
+
+def _run_create_appointment(base: str, args: dict) -> dict:
+    return create_appointment(args.get("date"), args.get("start"), args.get("end"),
+                              args.get("title"), args.get("location"))
+
+
+def _check_appointment(args: dict) -> dict:
+    return validate_appointment(args.get("date"), args.get("start"), args.get("end"),
+                                args.get("title"), args.get("location"))
+
+
 TOOL_FUNCS = {
-    "get_calendar_day": lambda base, a: get_calendar_day(base, a.get("dates", a.get("date"))),
-    "get_weather": lambda base, a: get_weather(base, a.get("city"), a.get("date")),
-    "get_connections": lambda base, a: get_connections(
-        base, a.get("from_city"), a.get("to_city"), a.get("date")),
-    "create_appointment": lambda base, a: create_appointment(
-        a.get("date"), a.get("start"), a.get("end"), a.get("title"), a.get("location")),
+    "get_calendar_day": _run_get_calendar_day,
+    "get_weather": _run_get_weather,
+    "get_connections": _run_get_connections,
+    "create_appointment": _run_create_appointment,
 }
 
 # Argument checks for irreversible tools that run BEFORE the approval step, so the user
 # is never asked about a call that would fail anyway. Return {"error": ...} on failure.
 PRECHECKS = {
-    "create_appointment": lambda a: validate_appointment(
-        a.get("date"), a.get("start"), a.get("end"), a.get("title"), a.get("location")),
+    "create_appointment": _check_appointment,
 }
 
 
@@ -154,6 +207,7 @@ def parse_call(name: str, raw_args: str | None) -> tuple[dict, dict | None]:
         return {"raw": raw_args}, {"error": f"Tool arguments are not valid JSON: {exc}"}
     if not isinstance(args, dict):
         return {"raw": raw_args}, {"error": "Tool arguments must be a JSON object."}
+
     if name in IRREVERSIBLE_TOOLS and name in PRECHECKS:
         check = PRECHECKS[name](args)
         if "error" in check:
@@ -173,6 +227,8 @@ def run_tool(name: str, args: dict, cfg: Config) -> dict:
         return {"error": f"Tool {name} failed: {type(exc).__name__}: {exc}"}
 
 
+# --- Token usage ---
+
 def usage_of(response) -> dict | None:
     """Token counts of one model call, if the endpoint reports them."""
     u = getattr(response, "usage", None)
@@ -185,6 +241,160 @@ def usage_of(response) -> dict | None:
 def add_usage(total: dict, usage: dict | None) -> None:
     for key, value in (usage or {}).items():
         total[key] = total.get(key, 0) + (value or 0)
+
+
+# --- The agent loop ---
+
+class PlannedCall(NamedTuple):
+    """One tool call of a model reply, after its arguments were parsed."""
+    call: object       # the tool call object from the model response (has .id)
+    name: str
+    args: dict
+    error: dict | None  # set if the arguments were invalid; the tool then does not run
+
+
+def _failed_generation(exc: APIError) -> dict:
+    """Groq puts the unparsable model output into the error body (the openai library
+    unwraps it to the "error" object). Keep it for debugging, even if empty."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and "failed_generation" in body:
+        return {"failed_generation": body["failed_generation"]}
+    return {}
+
+
+class _AgentRun:
+    """State of one run: the client, the approval gate, the message history and
+    the summed token counts. run() is the loop; the other methods are its steps."""
+
+    def __init__(self, task: str, cfg: Config, log: RunLog, today: date):
+        self.cfg = cfg
+        self.log = log
+        # max_retries=0: the library would otherwise retry 429s itself, blindly, even when
+        # the daily limit is used up. Rate limits are handled in create_with_rate_limit_retry().
+        self.client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key, max_retries=0)
+        self.gate = ApprovalGate(cfg.condition, log, cfg.auto_approve)
+        self.messages = [
+            {"role": "system", "content": system_prompt(today)},
+            {"role": "user", "content": task},
+        ]
+        self.usage_total: dict = {}  # summed token counts of all model calls in this run
+
+    def run(self) -> str:
+        for round_no in range(1, MAX_ROUNDS + 1):
+            result = self.call_model(round_no)
+            if result is None:
+                continue  # failed model call: costs a round, the run goes on
+            response, model_ms = result
+
+            choice = response.choices[0]
+            # Token counts and stop reason of this model call. finish_reason "length" means
+            # the reply was cut off at the output token limit.
+            usage = usage_of(response)
+            add_usage(self.usage_total, usage)
+            call_info = {"finish_reason": choice.finish_reason, "usage": usage}
+
+            if not choice.message.tool_calls:
+                answer = self.handle_text_reply(choice, model_ms, round_no, call_info)
+                if answer is not None:
+                    return answer
+                continue
+
+            self.echo_assistant_turn(choice.message)
+            self.run_tool_calls(choice.message, round_no, model_ms, call_info)
+
+        raise StepLimitError(
+            f"Step limit reached: no final answer after {MAX_ROUNDS} model calls.")
+
+    def call_model(self, round_no: int):
+        """One model call. Returns (response, model_ms), or None if the call failed in a
+        way the run can survive (rate limit, malformed tool call, outage)."""
+        start = time.perf_counter()
+        try:
+            response = create_with_rate_limit_retry(
+                self.client, self.cfg, self.messages, self.log, round_no)
+        except FATAL_MODEL_ERRORS:
+            raise  # wrong key / wrong model: retrying cannot help
+        # UsageLimitError (daily limit) is no APIError, so it passes through and ends the run.
+        except APIError as exc:
+            self.log.write(
+                "error", ok=False, duration_ms=elapsed_ms(start), round=round_no, fatal=False,
+                error=f"Model call failed, continuing: {type(exc).__name__}: {exc}",
+                **_failed_generation(exc))
+            return None
+        return response, elapsed_ms(start)
+
+    def handle_text_reply(self, choice, model_ms: float, round_no: int,
+                          call_info: dict) -> str | None:
+        """A reply without tool calls. Returns the final answer, or None if it was empty
+        (then the model is asked again in the next round)."""
+        answer = (choice.message.content or "").strip()
+        if answer:
+            self.log.write("final", ok=choice.finish_reason != "length", duration_ms=model_ms,
+                           round=round_no, answer=answer, usage_total=self.usage_total,
+                           **call_info)
+            return answer
+
+        self.log.write("error", ok=False, duration_ms=model_ms, round=round_no, fatal=False,
+                       error="Model returned neither an answer nor a tool call, continuing.",
+                       **call_info)
+        self.messages.append({
+            "role": "user",
+            "content": "Your last reply was empty. Call a tool or give the final answer.",
+        })
+        return None
+
+    def echo_assistant_turn(self, message) -> None:
+        """Put the assistant turn (with its tool calls) back into the history."""
+        tool_calls = []
+        for call in message.tool_calls:
+            tool_calls.append({
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": call.function.arguments},
+            })
+        self.messages.append({
+            "role": "assistant",
+            "content": message.content or "",
+            "tool_calls": tool_calls,
+        })
+
+    def run_tool_calls(self, message, round_no: int, model_ms: float,
+                       call_info: dict) -> None:
+        """Show the plan, then approve and run each tool call of one reply, in order."""
+        planned = []
+        for call in message.tool_calls:
+            args, error = parse_call(call.function.name, call.function.arguments)
+            planned.append(PlannedCall(call, call.function.name, args, error))
+
+        # Preview: show the plan before anything of this round runs.
+        valid_calls = [(p.name, p.args) for p in planned if p.error is None]
+        self.gate.show_plan(valid_calls, message.content or "")
+
+        for i, p in enumerate(planned):
+            # One model call can request several tools; its usage goes on the first
+            # tool_call only, so summing usage over the log does not count it twice.
+            usage_fields = call_info if i == 0 else {}
+            self.log.write("tool_call", tool=p.name, args=p.args, duration_ms=model_ms,
+                           round=round_no, **usage_fields)
+
+            error = p.error
+            if error is None and not self.gate.approve(p.name, p.args, round_no):
+                error = DENIED_RESULT
+
+            start = time.perf_counter()
+            result = error if error is not None else run_tool(p.name, p.args, self.cfg)
+            tool_ms = elapsed_ms(start)
+
+            ok = "error" not in result and result.get("approved") is not False
+            self.log.write("tool_result", tool=p.name, args=p.args, ok=ok,
+                           duration_ms=tool_ms, round=round_no, result=result)
+            self.gate.record(p.name, p.args, result)
+
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": p.call.id,
+                "content": json.dumps(result, ensure_ascii=False),
+            })
 
 
 def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) -> str:
@@ -202,104 +412,7 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
     is the only part that depends on cfg.condition. A denied call returns
     DENIED_RESULT to the model, which keeps planning.
     """
-    # max_retries=0: the library would otherwise retry 429s itself, blindly, even when the
-    # daily limit is used up. Rate limits are handled in create_with_rate_limit_retry().
-    client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key, max_retries=0)
-    gate = ApprovalGate(cfg.condition, log, cfg.auto_approve)
     today = today or date.today()
+    agent_run = _AgentRun(task, cfg, log, today)
     log.write("user_task", task=task, today=today.isoformat())
-
-    messages = [
-        {"role": "system", "content": system_prompt(today)},
-        {"role": "user", "content": task},
-    ]
-
-    usage_total: dict = {}  # summed token counts of all model calls in this run
-
-    for round_no in range(1, MAX_ROUNDS + 1):
-        start = time.perf_counter()
-        try:
-            response = create_with_rate_limit_retry(client, cfg, messages, log, round_no)
-        except FATAL_MODEL_ERRORS:
-            raise  # wrong key / wrong model: retrying cannot help
-        # UsageLimitError (daily limit) is no APIError, so it passes through and ends the run.
-        except APIError as exc:
-            # One failed model call (rate limit, malformed tool call, outage)
-            # costs a round but does not end the run.
-            model_ms = (time.perf_counter() - start) * 1000
-            # Groq puts the unparsable model output into the error body (the openai library
-            # unwraps it to the "error" object); keep it for debugging, even if empty.
-            body = getattr(exc, "body", None)
-            extra = {}
-            if isinstance(body, dict) and "failed_generation" in body:
-                extra["failed_generation"] = body["failed_generation"]
-            log.write("error", ok=False, duration_ms=model_ms, round=round_no, fatal=False,
-                      error=f"Model call failed, continuing: {type(exc).__name__}: {exc}",
-                      **extra)
-            continue
-        model_ms = (time.perf_counter() - start) * 1000
-        choice = response.choices[0]
-        message = choice.message
-        # Token counts and stop reason of this model call. finish_reason "length" means the
-        # reply was cut off at the output token limit.
-        usage = usage_of(response)
-        add_usage(usage_total, usage)
-        call_info = {"finish_reason": choice.finish_reason, "usage": usage}
-
-        if not message.tool_calls:
-            answer = (message.content or "").strip()
-            if answer:
-                log.write("final", ok=choice.finish_reason != "length", duration_ms=model_ms,
-                          round=round_no, answer=answer, usage_total=usage_total, **call_info)
-                return answer
-            log.write("error", ok=False, duration_ms=model_ms, round=round_no, fatal=False,
-                      error="Model returned neither an answer nor a tool call, continuing.",
-                      **call_info)
-            messages.append({"role": "user", "content":
-                             "Your last reply was empty. Call a tool or give the final answer."})
-            continue
-
-        # Echo the assistant turn (with its tool calls) back into the history.
-        messages.append({
-            "role": "assistant",
-            "content": message.content or "",
-            "tool_calls": [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.function.name, "arguments": call.function.arguments},
-                }
-                for call in message.tool_calls
-            ],
-        })
-
-        calls = [(call, call.function.name, *parse_call(call.function.name,
-                                                        call.function.arguments))
-                 for call in message.tool_calls]
-        # Preview: show the plan before anything of this round runs.
-        gate.show_plan([(name, args) for _, name, args, error in calls if error is None],
-                       message.content or "")
-
-        for i, (call, name, args, error) in enumerate(calls):
-            # One model call can request several tools; its usage goes on the first
-            # tool_call only, so summing usage over the log does not count it twice.
-            log.write("tool_call", tool=name, args=args, duration_ms=model_ms, round=round_no,
-                      **(call_info if i == 0 else {}))
-
-            if error is None and not gate.approve(name, args, round_no):
-                error = DENIED_RESULT
-            start = time.perf_counter()
-            result = error if error is not None else run_tool(name, args, cfg)
-            tool_ms = (time.perf_counter() - start) * 1000
-            ok = "error" not in result and result.get("approved") is not False
-            log.write("tool_result", tool=name, args=args, ok=ok,
-                      duration_ms=tool_ms, round=round_no, result=result)
-            gate.record(name, args, result)
-
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": json.dumps(result, ensure_ascii=False),
-            })
-
-    raise StepLimitError(f"Step limit reached: no final answer after {MAX_ROUNDS} model calls.")
+    return agent_run.run()

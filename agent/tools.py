@@ -184,6 +184,7 @@ def describe_call(name: str, args: dict) -> str:
                 f"{a.get('start')}-{a.get('end')}{where}")
     return f"{name}({json.dumps(a, ensure_ascii=False)})"
 
+
 # Names the model might use for a city -> the slug used in the data paths.
 CITY_ALIASES = {"munich": "muenchen", "munchen": "muenchen", "monaco di baviera": "muenchen"}
 
@@ -207,6 +208,10 @@ def parse_date(date_str) -> date | None:
         return None
 
 
+def _invalid_date(date_str) -> dict:
+    return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+
+
 def fetch(url: str) -> dict | None:
     """GET a JSON file. None means HTTP 404, i.e. no data."""
     response = httpx.get(url, timeout=10)
@@ -220,7 +225,7 @@ def calendar_day(data_base_url: str, date_str) -> dict:
     """Fetch {DATA_BASE_URL}/calendar/{YYYY-MM-DD}.json for one day."""
     day = parse_date(date_str)
     if day is None:
-        return {"date": date_str, "error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+        return {"date": date_str, **_invalid_date(date_str)}
 
     data = fetch(f"{data_base_url}/calendar/{day.isoformat()}.json")
     if data is None:
@@ -248,7 +253,7 @@ def get_weather(data_base_url: str, city: str, date_str: str) -> dict:
     """Fetch {DATA_BASE_URL}/weather/{city}/{YYYY-MM-DD}.json."""
     day = parse_date(date_str)
     if day is None:
-        return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+        return _invalid_date(date_str)
     slug = city_slug(city)
     if slug is None:
         return {"error": f"Invalid city name {city!r}."}
@@ -265,7 +270,7 @@ def get_connections(data_base_url: str, from_city: str, to_city: str, date_str: 
     """Fetch {DATA_BASE_URL}/transit/{from}/{to}/{YYYY-MM-DD}.json."""
     day = parse_date(date_str)
     if day is None:
-        return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+        return _invalid_date(date_str)
     src, dst = city_slug(from_city), city_slug(to_city)
     if src is None or dst is None:
         bad = from_city if src is None else to_city
@@ -298,7 +303,7 @@ def validate_appointment(date_str, start, end, title, location=None) -> dict:
     """
     day = parse_date(date_str)
     if day is None:
-        return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
+        return _invalid_date(date_str)
     t_start, t_end = parse_time(start), parse_time(end)
     if t_start is None or t_end is None:
         bad = start if t_start is None else end
@@ -309,13 +314,15 @@ def validate_appointment(date_str, start, end, title, location=None) -> dict:
         return {"error": "The appointment needs a non-empty title."}
     if location is not None and not isinstance(location, str):
         return {"error": "location must be a string."}
+
+    location = location.strip() if location else ""
     return {
         "date": day.isoformat(),
         "start": t_start,
         "end": t_end,
         "all_day": False,
         "title": title.strip()[:200],
-        "location": location.strip() if location and location.strip() else None,
+        "location": location or None,
     }
 
 
