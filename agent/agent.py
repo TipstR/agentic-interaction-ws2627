@@ -397,11 +397,16 @@ class _AgentRun:
             })
 
 
-def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) -> str:
+def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None,
+              origin: str = "user") -> str:
     """Loop until the model answers without tool calls.
 
     `today` pins the date relative dates are resolved against (used by the
-    manual tests); None means the real current date.
+    manual tests and the trigger); None means the real current date.
+
+    `origin` says where the task came from: "user" (a requested run) or
+    "trigger" (agent/trigger.py). It is logged on the user_task event; the
+    model gets the same system prompt and tools either way.
 
     Every round is one model call. A step that goes wrong (failed model call,
     unparsable arguments, failed tool) is logged and the loop carries on.
@@ -414,5 +419,5 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None) ->
     """
     today = today or date.today()
     agent_run = _AgentRun(task, cfg, log, today)
-    log.write("user_task", task=task, today=today.isoformat())
+    log.write("user_task", task=task, today=today.isoformat(), origin=origin)
     return agent_run.run()

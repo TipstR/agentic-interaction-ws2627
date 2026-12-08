@@ -22,7 +22,9 @@ class RunLog:
     def write(self, event: str, *, ok: bool = True, duration_ms: float | None = None,
               tool: str | None = None, args: dict | None = None, **extra) -> None:
         """event is one of: user_task, tool_call, tool_result, final, error, and in the
-        preview condition approval_request, approval_granted, approval_denied."""
+        preview condition approval_request, approval_granted, approval_denied.
+        A triggered run (python -m agent --trigger) starts with a trigger event; if the
+        trigger acts, user_task follows with origin="trigger"."""
         record = {
             "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds"),
             "run_id": self.run_id,

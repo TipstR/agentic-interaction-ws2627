@@ -119,6 +119,58 @@ rephrase the whole request. It also violates **G11 "Make clear why the system di
 did"**: the plan shows *what* will be created but not *why* (e.g. why one hour, or whether the
 slot was checked for conflicts with other appointments, which the agent does not do).
 
+## Run: the context trigger
+
+`python -m agent --trigger` gets no task. It decides for itself whether there is anything to
+do, runs once and ends, as a cron entry would start it (no service, no loop). On every run it
+reads `context.json` under `DATA_BASE_URL`: the current time (`now`), the quiet hours
+(`quiet_hours`, e.g. `["22:00", "07:00"]`) and the `signals`.
+
+```bash
+# outside the quiet hours (now = 2026-10-29T07:20 from the context):
+CONDITION=direct python -m agent --trigger
+# inside the quiet hours: NOW replaces the time from the context
+NOW=2026-10-29T23:10 CONDITION=direct python -m agent --trigger
+```
+
+```powershell
+$env:CONDITION = "direct"; python -m agent --trigger
+$env:NOW = "2026-10-29T23:10"; $env:CONDITION = "direct"; python -m agent --trigger
+Remove-Item Env:NOW
+```
+
+The rule is in code (`agent/trigger.py`), not in the model, and is checked before any model
+call:
+
+- **Within the quiet hours** the agent does nothing and prints why
+  (`Nothing to do: it is 23:10, within the quiet hours (22:00-07:00), so I stay silent.`).
+  The start of the quiet hours is inside them, the end is not (22:00 is quiet, 07:00 is not).
+- **Without a signal** it does nothing either and prints why.
+- **Otherwise** the signals become a task (`task_from_signals()`), and the normal agent loop
+  works on it, with `today` set to the date of `now`. For a `travel_time` signal the agent
+  looks up the calendar and the trains; a connection counts only if it leaves after the
+  earlier appointment ends and arrives before the later one starts. If one fits, it blocks the
+  travel time with `create_appointment`; if none fits, it creates nothing and says so. With
+  the mock data as they are, no train leaves Ulm after 10:00 on 29 Oct, so the agent reports
+  that there is no feasible connection.
+
+`NOW` uses the same format as `now` in the context (`YYYY-MM-DDTHH:MM`). An unreadable `NOW`,
+`now` or `quiet_hours`, or a missing `context.json`, ends the run with an error (exit code
+`1`) without acting. Doing nothing is a normal end (exit code `0`).
+
+Whether the agent asks before creating an appointment or creates it directly is still decided
+by `CONDITION`, not by the trigger. The reason for doing nothing and the final answer go to
+standard output; `Triggered: …`, plan, question and report go to standard error.
+
+To check the case without a signal, serve a local copy of the mock data (README of the data
+repository, "Ohne Netz"), set `"signals": []` in its `v1/context.json` and point
+`DATA_BASE_URL` at it:
+
+```bash
+DATA_BASE_URL=http://localhost:8000/v1 CONDITION=direct python -m agent --trigger
+# Nothing to do: it is 07:20 and there is no signal in the context.
+```
+
 ## How a run ends
 
 - **Answer:** the model replies without a tool call. Log ends with `final`, exit code `0`.
@@ -155,7 +207,7 @@ Each run writes its own JSONL file to `logs/<YYYY-MM-DD>/<HHMMSS>_<run id>.jsonl
 | `ts` | ISO 8601 time stamp |
 | `run_id` | one ID per run |
 | `condition` | `preview` or `direct`, on every line |
-| `event` | `user_task`, `tool_call`, `tool_result`, `final`, `error`; in `preview` also `approval_request`, then `approval_granted` or `approval_denied` |
+| `event` | `user_task`, `tool_call`, `tool_result`, `final`, `error`; in `preview` also `approval_request`, then `approval_granted` or `approval_denied`; a triggered run starts with `trigger` |
 | `tool`, `args` | tool name and arguments |
 | `ok` | whether the step succeeded |
 | `model` | model name as sent to the endpoint |
@@ -166,6 +218,12 @@ Additional fields: `task`, `result`, `answer`, `error`, `round` (number of the m
 (the question shown), `answer` (what the user typed, empty on no input), `auto` (`true` with
 `AUTO_APPROVE=1`), and `duration_ms` is how long the user took to answer. A denied call is
 logged as `tool_result` with `ok: false`.
+
+Origin of a run: `user_task` carries `origin`, `user` for a requested run and `trigger` for
+one started by `python -m agent --trigger`. A triggered run's log starts with a `trigger`
+event: `act` (whether the agent acts), `reason`, `now` and `now_source` (`NOW` or `context`),
+`quiet_hours` and the `signals` from the context. If the trigger does nothing, `trigger` is
+the only line in the log.
 
 Token usage of each model call: `usage` (`prompt_tokens`, `completion_tokens`,
 `total_tokens`) and `finish_reason` (`stop`, `tool_calls`, or `length` if the reply was cut
@@ -197,10 +255,11 @@ to its JSONL log and an empty pass/fail field.
 
 | File | Purpose |
 |---|---|
-| `agent/__main__.py` | CLI entry point (`python -m agent "…"`) |
+| `agent/__main__.py` | CLI entry point (`python -m agent "…"`, `python -m agent --trigger`) |
 | `agent/config.py` | reads `.env` / environment, checks `CONDITION` |
 | `agent/tools.py` | tool descriptions for the model, the HTTP fetches of calendar, weather and transit (404 → "no data" result), `create_appointment` and `IRREVERSIBLE_TOOLS` |
 | `agent/approval.py` | the approval step: plan and question (`preview`) or report (`direct`) |
 | `agent/agent.py` | the agent loop, step limit and per-step error handling |
+| `agent/trigger.py` | the context trigger: reads `context.json`, quiet hours and signals, turns a signal into a task |
 | `agent/runlog.py` | JSONL run log |
 | `manual_tests/` | test questions and the runner that writes the review report |
