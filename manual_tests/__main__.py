@@ -3,10 +3,12 @@
     python -m manual_tests                 # all questions, today = 2026-10-28
     python -m manual_tests --only 1,5,7    # a subset
     python -m manual_tests --today 2026-11-01
+    python -m manual_tests --trigger       # the trigger scenarios (exercise 6) instead
 """
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import date, datetime
@@ -14,8 +16,10 @@ from datetime import date, datetime
 from agent.agent import UsageLimitError, run_agent
 from agent.config import REPO_ROOT, load_config
 from agent.runlog import RunLog
+from agent.trigger import act_on_context, load_context
 
 from .questions import QUESTIONS
+from .trigger_scenarios import TRIGGER_SCENARIOS
 
 REPORT_DIR = REPO_ROOT / "test_runs"
 DEFAULT_TODAY = "2026-10-28"  # a Wednesday inside the mock calendar range
@@ -71,14 +75,22 @@ def md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def write_report(results: list[dict], model: str, condition: str, today: date,
+def write_report(results: list[dict], model: str, condition: str, today: date | None,
                  started: datetime) -> str:
+    """today=None means a trigger run: every scenario sets its own time."""
+    if today is None:
+        title = "# Manual test run: trigger scenarios"
+        today_line = "- **Time:** set by each scenario's `now`"
+    else:
+        title = "# Manual test run"
+        today_line = f"- **Pinned today:** {today.isoformat()} ({today.strftime('%A')})"
+
     lines = [
-        "# Manual test run",
+        title,
         "",
         f"- **Model:** `{model}`",
         f"- **Condition:** `{condition}`",
-        f"- **Pinned today:** {today.isoformat()} ({today.strftime('%A')})",
+        today_line,
         f"- **Started:** {started.isoformat(timespec='seconds')}",
         "",
         "## Summary",
@@ -97,6 +109,11 @@ def write_report(results: list[dict], model: str, condition: str, today: date,
             "",
             f"**Question:** {r['question']}",
             "",
+        ]
+        if "context" in r:
+            changes = json.dumps(r["context"], ensure_ascii=False) if r["context"] else "none"
+            lines += [f"**Context changes:** `{changes}`", ""]
+        lines += [
             f"**Check:** {r['expect']}",
             "",
             "**Answer:**",
@@ -123,12 +140,60 @@ def write_report(results: list[dict], model: str, condition: str, today: date,
     return str(path)
 
 
-def main() -> int:
+def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m manual_tests")
     parser.add_argument("--today", default=DEFAULT_TODAY,
                         help=f"date relative questions resolve against (default {DEFAULT_TODAY})")
     parser.add_argument("--only", help="comma-separated question ids, e.g. 1,5,7")
-    opts = parser.parse_args()
+    parser.add_argument("--trigger", action="store_true",
+                        help="run the trigger scenarios (exercise 6) instead of the questions")
+    return parser.parse_args()
+
+
+def scenario_context(base_context: dict, scenario: dict) -> dict:
+    """The published context with the scenario's keys replaced."""
+    context = dict(base_context)
+    context.update(scenario["context"])
+    return context
+
+
+def run_item(item: dict, cfg, log: RunLog, today: date, base_context: dict | None) -> str:
+    """One run: a trigger scenario if base_context is given, otherwise a question."""
+    if base_context is not None:
+        return act_on_context(scenario_context(base_context, item), cfg, log)
+    return run_agent(item["question"], cfg, log, today)
+
+
+def run_all(items: list[dict], cfg, today: date, base_context: dict | None) -> list[dict]:
+    """Run every item, one log each. Stops early if the daily rate limit is used up."""
+    results = []
+    for i, item in enumerate(items, 1):
+        log = RunLog(cfg.model, cfg.condition)
+        t0 = time.perf_counter()
+        limit_hit = False
+        try:
+            answer, status = run_item(item, cfg, log, today, base_context), "ok"
+        except Exception as exc:  # record and carry on with the next item
+            answer, status = f"{type(exc).__name__}: {exc}", "error"
+            log.write("error", ok=False, error=answer)
+            limit_hit = isinstance(exc, UsageLimitError)
+
+        info = read_log(log.path)
+        results.append({**item, **info, "answer": answer, "status": status,
+                        "duration_s": time.perf_counter() - t0,
+                        "log": log.path.relative_to(REPO_ROOT).as_posix()})
+        print(f"[{i:02d}/{len(items)}] {status:5} {info['rounds']} rounds "
+              f"{info['tokens']:>6} tok  {len(info['errors'])} err  {item['question']}")
+
+        if limit_hit:  # every further item would fail the same way
+            print(f"\nDaily rate limit reached, skipping the remaining "
+                  f"{len(items) - i} items.")
+            break
+    return results
+
+
+def main() -> int:
+    opts = parse_options()
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -142,31 +207,24 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    questions = [q for q in QUESTIONS if wanted is None or q["id"] in wanted]
-    started = datetime.now()
-    results = []
-    for i, q in enumerate(questions, 1):
-        log = RunLog(cfg.model, cfg.condition)
-        t0 = time.perf_counter()
-        limit_hit = False
+    base_context = None
+    items = QUESTIONS
+    if opts.trigger:
+        # Every scenario sets its own "now"; a NOW left in the shell would override it.
+        os.environ.pop("NOW", None)
+        items = TRIGGER_SCENARIOS
         try:
-            answer, status = run_agent(q["question"], cfg, log, today), "ok"
-        except Exception as exc:  # record and carry on with the next question
-            answer, status = f"{type(exc).__name__}: {exc}", "error"
-            log.write("error", ok=False, error=answer)
-            limit_hit = isinstance(exc, UsageLimitError)
-        info = read_log(log.path)
-        results.append({**q, **info, "answer": answer, "status": status,
-                        "duration_s": time.perf_counter() - t0,
-                        "log": log.path.relative_to(REPO_ROOT).as_posix()})
-        print(f"[{i:02d}/{len(questions)}] {status:5} {info['rounds']} rounds "
-              f"{info['tokens']:>6} tok  {len(info['errors'])} err  {q['question']}")
-        if limit_hit:  # every further question would fail the same way
-            print(f"\nDaily rate limit reached, skipping the remaining "
-                  f"{len(questions) - i} questions.")
-            break
+            base_context = load_context(cfg.data_base_url)
+        except Exception as exc:  # TriggerError, network failure
+            print(f"Error: cannot read context.json: {exc}", file=sys.stderr)
+            return 2
 
-    path = write_report(results, cfg.model, cfg.condition, today, started)
+    items = [item for item in items if wanted is None or item["id"] in wanted]
+    started = datetime.now()
+    results = run_all(items, cfg, today, base_context)
+
+    report_today = None if opts.trigger else today
+    path = write_report(results, cfg.model, cfg.condition, report_today, started)
     print(f"\nReport: {path}")
     return 0
 

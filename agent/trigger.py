@@ -175,6 +175,12 @@ def run_trigger(cfg: Config, log: RunLog) -> str:
     """One triggered run. Returns what goes to standard output: the reason for doing
     nothing, or the agent's answer."""
     context = load_context(cfg.data_base_url)
+    return act_on_context(context, cfg, log)
+
+
+def act_on_context(context: dict, cfg: Config, log: RunLog) -> str:
+    """Apply the rule to `context` and, if it says so, run the agent. Separate from
+    run_trigger() so the manual tests can pass a changed context (other time, no signal)."""
     decision = decide(context)
 
     log.write("trigger", act=decision.act, reason=decision.reason,

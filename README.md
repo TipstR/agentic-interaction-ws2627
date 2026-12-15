@@ -162,8 +162,10 @@ Whether the agent asks before creating an appointment or creates it directly is 
 by `CONDITION`, not by the trigger. The reason for doing nothing and the final answer go to
 standard output; `Triggered: …`, plan, question and report go to standard error.
 
-To check the case without a signal, serve a local copy of the mock data (README of the data
-repository, "Ohne Netz"), set `"signals": []` in its `v1/context.json` and point
+To check the case without a signal (and other contexts) without serving the data yourself,
+use the trigger scenarios of the manual tests (`python -m manual_tests --trigger`, see
+[Manual tests](#manual-tests)). Alternatively serve a local copy of the mock data (README of
+the data repository, "Ohne Netz"), set `"signals": []` in its `v1/context.json` and point
 `DATA_BASE_URL` at it:
 
 ```bash
@@ -251,6 +253,32 @@ mock calendar (2026-10-26 to 2026-11-08). Each run writes `test_runs/<timestamp>
 for every question: what to check, the answer, the tool calls made, rounds used, the path
 to its JSONL log and an empty pass/fail field.
 
+### Trigger scenarios (exercise 6)
+
+```bash
+CONDITION=direct python -m manual_tests --trigger              # all scenarios
+CONDITION=direct python -m manual_tests --trigger --only 2,5   # a subset
+```
+
+Instead of questions, `manual_tests/trigger_scenarios.py` lists contexts for
+`python -m agent --trigger`. Each scenario starts from the published `context.json` and
+replaces some keys (`now`, `signals`), so no local copy of the data is needed: signal at
+07:20 (no train fits), quiet hours at 23:10 and at exactly 22:00, exactly 07:00, no signal,
+a return trip where ICE 591 fits (creates one appointment), a day without timetable data and
+a signal type without its own instruction. `NOW` is ignored here. The report has the same
+form, with the context changes of each scenario.
+
+### Unit tests for the trigger rule
+
+```bash
+python -m unittest
+```
+
+`tests/test_trigger.py` checks the rule in `agent/trigger.py` without model or network: the
+quiet hours (over midnight, start inside, end outside), no signal, `NOW` over `now`,
+unreadable `now` / `NOW` / `quiet_hours` / `signals`, the task text per signal type, and
+that the agent is only started when the rule says so. No `CONDITION` or API key needed.
+
 ## Structure
 
 | File | Purpose |
@@ -262,4 +290,5 @@ to its JSONL log and an empty pass/fail field.
 | `agent/agent.py` | the agent loop, step limit and per-step error handling |
 | `agent/trigger.py` | the context trigger: reads `context.json`, quiet hours and signals, turns a signal into a task |
 | `agent/runlog.py` | JSONL run log |
-| `manual_tests/` | test questions and the runner that writes the review report |
+| `manual_tests/` | test questions, trigger scenarios and the runner that writes the review report |
+| `tests/` | unit tests for the trigger rule (`python -m unittest`) |
