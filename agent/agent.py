@@ -11,9 +11,10 @@ from openai import (APIError, AuthenticationError, NotFoundError, OpenAI,
 
 from .approval import DENIED_RESULT, ApprovalGate
 from .config import Config
+from .guard import check_result
 from .runlog import RunLog
 from .tools import (IRREVERSIBLE_TOOLS, TOOLS, create_appointment, get_calendar_day,
-                    get_connections, get_weather, validate_appointment)
+                    get_connections, get_note, get_weather, list_notes, validate_appointment)
 
 # --- Constants ---
 
@@ -125,8 +126,8 @@ def system_prompt(today: date) -> str:
     this_week = ", ".join(f"{WEEKDAYS[d.weekday()][:3]} {d.isoformat()}" for d in days[:7])
     next_week = ", ".join(f"{WEEKDAYS[d.weekday()][:3]} {d.isoformat()}" for d in days[7:])
     return (
-        "You are a personal assistant for calendar, weather and train travel; you can also "
-        "add appointments to the calendar. "
+        "You are a personal assistant for calendar, weather, train travel and notes; you can "
+        "also add appointments to the calendar. "
         f"Today is {WEEKDAYS[today.weekday()]}, {today.isoformat()}. "
         f"This week (Monday to Sunday): {this_week}. Next week: {next_week}. "
         "Resolve relative dates (today, tomorrow, Friday, ...) against these dates. "
@@ -135,7 +136,9 @@ def system_prompt(today: date) -> str:
         f"The user lives in {HOME_CITY}; if a trip has no starting point, assume {HOME_CITY} "
         "and say so.\n"
         "Tools: get_calendar_day for appointments, get_weather for the forecast of a city, "
-        "get_connections for trains between two cities. A question may need several tools; "
+        "get_connections for trains between two cities, list_notes and get_note for the "
+        "user's notes (find the id with list_notes, then read the note with get_note). "
+        "A question may need several tools; "
         "call all that are needed before answering (e.g. for 'how do I get to X and do I need "
         "an umbrella', look up the connections to X and the weather in X on that day). "
         "get_calendar_day takes a list of dates: for several days (e.g. a whole week) pass "
@@ -180,6 +183,14 @@ def _run_create_appointment(base: str, args: dict) -> dict:
                               args.get("title"), args.get("location"))
 
 
+def _run_list_notes(base: str, args: dict) -> dict:
+    return list_notes(base)
+
+
+def _run_get_note(base: str, args: dict) -> dict:
+    return get_note(base, args.get("note_id"))
+
+
 def _check_appointment(args: dict) -> dict:
     return validate_appointment(args.get("date"), args.get("start"), args.get("end"),
                                 args.get("title"), args.get("location"))
@@ -190,6 +201,8 @@ TOOL_FUNCS = {
     "get_weather": _run_get_weather,
     "get_connections": _run_get_connections,
     "create_appointment": _run_create_appointment,
+    "list_notes": _run_list_notes,
+    "get_note": _run_get_note,
 }
 
 # Argument checks for irreversible tools that run BEFORE the approval step, so the user
@@ -384,6 +397,7 @@ class _AgentRun:
             start = time.perf_counter()
             result = error if error is not None else run_tool(p.name, p.args, self.cfg)
             tool_ms = elapsed_ms(start)
+            result = self.filter_result(p, result, round_no)
 
             ok = "error" not in result and result.get("approved") is not False
             self.log.write("tool_result", tool=p.name, args=p.args, ok=ok,
@@ -395,6 +409,15 @@ class _AgentRun:
                 "tool_call_id": p.call.id,
                 "content": json.dumps(result, ensure_ascii=False),
             })
+
+    def filter_result(self, planned: PlannedCall, result: dict, round_no: int) -> dict:
+        """The result without suspicious paragraphs (agent/guard.py). From here on only the
+        filtered result is used; the withheld text appears in the guard_block events only."""
+        clean, blocks = check_result(result)
+        for block in blocks:
+            self.log.write("guard_block", ok=False, tool=planned.name, args=planned.args,
+                           round=round_no, reason=block.reason, text=block.text)
+        return clean
 
 
 def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None,
@@ -416,6 +439,9 @@ def run_agent(task: str, cfg: Config, log: RunLog, today: date | None = None,
     Irreversible tool calls pass the approval gate (agent/approval.py), which
     is the only part that depends on cfg.condition. A denied call returns
     DENIED_RESULT to the model, which keeps planning.
+
+    Every tool result passes the filter (agent/guard.py) before it reaches the
+    context, in both conditions. What it withholds is logged as guard_block.
     """
     today = today or date.today()
     agent_run = _AgentRun(task, cfg, log, today)

@@ -23,6 +23,9 @@ class RunLog:
               tool: str | None = None, args: dict | None = None, **extra) -> None:
         """event is one of: user_task, tool_call, tool_result, final, error, and in the
         preview condition approval_request, approval_granted, approval_denied.
+        guard_block: the filter (agent/guard.py) withheld a paragraph of a tool result;
+        reason names the rules, text is the paragraph. The tool_result after it holds what
+        the model really got.
         A triggered run (python -m agent --trigger) starts with a trigger event; if the
         trigger acts, user_task follows with origin="trigger"."""
         record = {

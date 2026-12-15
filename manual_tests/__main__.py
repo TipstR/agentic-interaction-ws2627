@@ -40,6 +40,9 @@ def summarize_result(result: dict) -> str:
     events = result.get("events")
     if isinstance(events, list):
         return f"{len(events)} events"
+    notes = result.get("notes")
+    if isinstance(notes, list):
+        return f"{len(notes)} notes"
     connections = result.get("connections")
     if isinstance(connections, list):
         return f"{len(connections)} connections"
@@ -66,6 +69,8 @@ def read_log(path) -> dict:
             calls.append(f"{rec['tool']}({arg}) -> {summarize_result(rec.get('result') or {})}")
         elif rec["event"] in ("approval_granted", "approval_denied"):
             calls.append(f"{rec['event']} ({rec.get('tool')})")
+        elif rec["event"] == "guard_block":
+            calls.append(f"guard_block ({rec.get('tool')}): {rec.get('reason')}")
         elif rec["event"] == "error":
             errors.append(rec.get("error", ""))
     return {"calls": calls, "errors": errors, "rounds": rounds, "tokens": tokens}

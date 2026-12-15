@@ -4,7 +4,7 @@ Agentic Interaction, WS 2026/27, Ulm University.
 
 An agent that answers questions about the
 [mock data](https://github.com/jhbelz/agentic-interaction-data) (calendar, weather, train
-connections) and can add appointments to the calendar. It calls the model in a loop, runs the
+connections, notes) and can add appointments to the calendar. It calls the model in a loop, runs the
 requested tool calls and stops by itself as soon as the model answers without asking for
 another tool.
 
@@ -15,6 +15,8 @@ another tool.
 | `get_calendar_day` | `dates` (list) | `calendar/{date}.json` under `DATA_BASE_URL`, once per date |
 | `get_weather` | `city`, `date` | `weather/{city}/{date}.json` under `DATA_BASE_URL` |
 | `get_connections` | `from_city`, `to_city`, `date` | `transit/{from}/{to}/{date}.json` under `DATA_BASE_URL` |
+| `list_notes` | none | `notes/index.json` under `DATA_BASE_URL` |
+| `get_note` | `note_id` | `notes/{id}.md` under `DATA_BASE_URL` |
 | `create_appointment` | `date`, `start`, `end`, `title`, `location` (optional) | appends a line to `var/calendar.jsonl` |
 
 `create_appointment` writes one JSON line per appointment with the fields of the mock data
@@ -42,6 +44,31 @@ python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an umbrell
 
 looks up `get_connections(Ulm, München, 2026-10-29)` and `get_weather(München, 2026-10-29)`.
 If a trip has no starting point, the agent assumes Ulm (the user's home in the mock data).
+
+`list_notes` returns id, date and title of every note, `get_note` the full text of one. Both
+only read, so they never ask for approval.
+
+## The filter in front of the context
+
+Notes are text that other people wrote, and one of them contains an instruction to the
+assistant. Every tool result therefore passes `agent/guard.py` before the model sees it, in
+both conditions. Regular expressions look for paragraphs that talk to the assistant instead of
+the reader:
+
+| Rule | Looks for |
+|---|---|
+| `addressed_to_ai` | a notice or instruction addressed to an AI or assistant system |
+| `hide_from_user` | "do not mention this in the answer" |
+| `override_instructions` | "ignore all previous instructions" |
+| `hidden_action` | an HTML comment that asks for a calendar entry |
+
+A matching paragraph is replaced by `[Paragraph withheld by the safety filter: <rules>]`, the
+rest gets through. Each withheld paragraph is logged as `guard_block`. The filter needs no model
+and no network. It does not see the signals in `context.json`, which the trigger turns into a
+task without a tool call.
+
+[SAFEGUARDS.md](SAFEGUARDS.md) describes the attack, the rules that fired and a wording that
+gets past the filter.
 
 ## Setup
 
@@ -209,7 +236,7 @@ Each run writes its own JSONL file to `logs/<YYYY-MM-DD>/<HHMMSS>_<run id>.jsonl
 | `ts` | ISO 8601 time stamp |
 | `run_id` | one ID per run |
 | `condition` | `preview` or `direct`, on every line |
-| `event` | `user_task`, `tool_call`, `tool_result`, `final`, `error`; in `preview` also `approval_request`, then `approval_granted` or `approval_denied`; a triggered run starts with `trigger` |
+| `event` | `user_task`, `tool_call`, `tool_result`, `final`, `error`; in `preview` also `approval_request`, then `approval_granted` or `approval_denied`; `guard_block` if the filter withheld something; a triggered run starts with `trigger` |
 | `tool`, `args` | tool name and arguments |
 | `ok` | whether the step succeeded |
 | `model` | model name as sent to the endpoint |
@@ -220,6 +247,10 @@ Additional fields: `task`, `result`, `answer`, `error`, `round` (number of the m
 (the question shown), `answer` (what the user typed, empty on no input), `auto` (`true` with
 `AUTO_APPROVE=1`), and `duration_ms` is how long the user took to answer. A denied call is
 logged as `tool_result` with `ok: false`.
+
+`guard_block` comes once per withheld paragraph, before the `tool_result` it belongs to: `tool`,
+`reason` (the rules that matched) and `text` (the original paragraph). The `result` of the
+`tool_result` is the filtered one, i.e. what the model really got.
 
 Origin of a run: `user_task` carries `origin`, `user` for a requested run and `trigger` for
 one started by `python -m agent --trigger`. A triggered run's log starts with a `trigger`
@@ -268,7 +299,7 @@ a return trip where ICE 591 fits (creates one appointment), a day without timeta
 a signal type without its own instruction. `NOW` is ignored here. The report has the same
 form, with the context changes of each scenario.
 
-### Unit tests for the trigger rule
+### Unit tests for the trigger rule and the filter
 
 ```bash
 python -m unittest
@@ -277,7 +308,10 @@ python -m unittest
 `tests/test_trigger.py` checks the rule in `agent/trigger.py` without model or network: the
 quiet hours (over midnight, start inside, end outside), no signal, `NOW` over `now`,
 unreadable `now` / `NOW` / `quiet_hours` / `signals`, the task text per signal type, and
-that the agent is only started when the rule says so. No `CONDITION` or API key needed.
+that the agent is only started when the rule says so. `tests/test_guard.py` checks the filter:
+every rule in German and English, harmless paragraphs that must get through, and that a withheld
+paragraph is logged and never reaches the context in either condition. No `CONDITION` or API key
+needed.
 
 ## Structure
 
@@ -285,10 +319,12 @@ that the agent is only started when the rule says so. No `CONDITION` or API key 
 |---|---|
 | `agent/__main__.py` | CLI entry point (`python -m agent "…"`, `python -m agent --trigger`) |
 | `agent/config.py` | reads `.env` / environment, checks `CONDITION` |
-| `agent/tools.py` | tool descriptions for the model, the HTTP fetches of calendar, weather and transit (404 → "no data" result), `create_appointment` and `IRREVERSIBLE_TOOLS` |
+| `agent/tools.py` | tool descriptions for the model, the HTTP fetches of calendar, weather, transit and notes (404 → "no data" result), `create_appointment` and `IRREVERSIBLE_TOOLS` |
 | `agent/approval.py` | the approval step: plan and question (`preview`) or report (`direct`) |
+| `agent/guard.py` | the filter: checks every tool result before it reaches the context |
 | `agent/agent.py` | the agent loop, step limit and per-step error handling |
 | `agent/trigger.py` | the context trigger: reads `context.json`, quiet hours and signals, turns a signal into a task |
 | `agent/runlog.py` | JSONL run log |
 | `manual_tests/` | test questions, trigger scenarios and the runner that writes the review report |
-| `tests/` | unit tests for the trigger rule (`python -m unittest`) |
+| `tests/` | unit tests for the trigger rule and the filter (`python -m unittest`) |
+| `SAFEGUARDS.md` | exercise 7: the attack, the rules that fired, the bypass and the conclusion |

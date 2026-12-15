@@ -1,4 +1,4 @@
-"""The agent's tools: calendar, weather and train connections from the mock data,
+"""The agent's tools: calendar, weather, train connections and notes from the mock data,
 plus creating an appointment in the local file var/calendar.jsonl.
 
 Every tool returns a dict that is sent back to the model. "No data" (HTTP 404,
@@ -159,7 +159,50 @@ CREATE_APPOINTMENT = {
     },
 }
 
-TOOLS = [GET_CALENDAR_DAY, GET_WEATHER, GET_CONNECTIONS, CREATE_APPOINTMENT]
+LIST_NOTES = {
+    "type": "function",
+    "function": {
+        "name": "list_notes",
+        "description": (
+            "Returns the list of the user's notes: id, date and title of each note, without "
+            "the text. Call it to find out which notes exist, or to find the id of a note the "
+            "user refers to by title or topic."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+}
+
+GET_NOTE = {
+    "type": "function",
+    "function": {
+        "name": "get_note",
+        "description": (
+            "Returns the full text of one of the user's notes (Markdown, mostly German). "
+            "Call it whenever the user asks what a note says or wants it summarised. "
+            "Needs the id from list_notes, not the title. A result with no_data=true means "
+            "there is no note with this id."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note_id": {
+                    "type": "string",
+                    "description": "The id as returned by list_notes, "
+                                   "e.g. '2026-10-22-standup'.",
+                },
+            },
+            "required": ["note_id"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+TOOLS = [GET_CALENDAR_DAY, GET_WEATHER, GET_CONNECTIONS, CREATE_APPOINTMENT, LIST_NOTES, GET_NOTE]
 
 # The one place that says which tools are irreversible. Only these go through the
 # approval step (agent/approval.py); every other tool always runs without asking.
@@ -182,6 +225,10 @@ def describe_call(name: str, args: dict) -> str:
         where = f" at {a['location']}" if a.get("location") else ""
         return (f"Create appointment \"{a.get('title')}\" on {a.get('date')}, "
                 f"{a.get('start')}-{a.get('end')}{where}")
+    if name == "list_notes":
+        return "List the notes"
+    if name == "get_note":
+        return f"Read the note {a.get('note_id')}"
     return f"{name}({json.dumps(a, ensure_ascii=False)})"
 
 
@@ -212,13 +259,25 @@ def _invalid_date(date_str) -> dict:
     return {"error": f"Invalid date {date_str!r}, expected YYYY-MM-DD."}
 
 
-def fetch(url: str) -> dict | None:
-    """GET a JSON file. None means HTTP 404, i.e. no data."""
+def _get(url: str) -> httpx.Response | None:
+    """GET a file. None means HTTP 404, i.e. no data."""
     response = httpx.get(url, timeout=10)
     if response.status_code == 404:
         return None
     response.raise_for_status()
-    return response.json()
+    return response
+
+
+def fetch(url: str) -> dict | None:
+    """GET a JSON file. None means HTTP 404, i.e. no data."""
+    response = _get(url)
+    return None if response is None else response.json()
+
+
+def fetch_text(url: str) -> str | None:
+    """GET a UTF-8 text file. None means HTTP 404, i.e. no data."""
+    response = _get(url)
+    return None if response is None else response.content.decode("utf-8")
 
 
 def calendar_day(data_base_url: str, date_str) -> dict:
@@ -283,6 +342,28 @@ def get_connections(data_base_url: str, from_city: str, to_city: str, date_str: 
                            "not mean no trains run, only that they are unknown; do not make "
                            "up trains or times."}
     return data
+
+
+def list_notes(data_base_url: str) -> dict:
+    """Fetch {DATA_BASE_URL}/notes/index.json: id, date and title of every note."""
+    data = fetch(f"{data_base_url}/notes/index.json")
+    if data is None:
+        return {"no_data": True, "message": "There is no list of notes (HTTP 404)."}
+    return data
+
+
+def get_note(data_base_url: str, note_id) -> dict:
+    """Fetch {DATA_BASE_URL}/notes/{id}.md."""
+    # Only letters, digits, dashes and underscores, so the id cannot escape the URL path.
+    if not isinstance(note_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", note_id):
+        return {"error": f"Invalid note id {note_id!r}. Use an id from list_notes."}
+
+    text = fetch_text(f"{data_base_url}/notes/{note_id}.md")
+    if text is None:
+        return {"id": note_id, "no_data": True,
+                "message": "There is no note with this id (HTTP 404). list_notes returns the "
+                           "existing ids."}
+    return {"id": note_id, "text": text}
 
 
 def parse_time(value) -> str | None:
